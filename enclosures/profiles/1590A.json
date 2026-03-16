@@ -1,0 +1,13 @@
+{
+  "name": "Hammond 1590A",
+  "pcb_width_mm": 34,
+  "pcb_height_mm": 59,
+  "standoffs": [
+    [-17, -29.5],
+    [ 17, -29.5],
+    [-17,  29.5],
+    [ 17,  29.5]
+  ],
+  "standoff_keepout_radius_mm": 3.0,
+  "notes": "Smallest common enclosure. Very tight space, usually 1 pot and 1 jack."
+}

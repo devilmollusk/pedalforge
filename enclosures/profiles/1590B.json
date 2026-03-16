@@ -1,0 +1,13 @@
+{
+  "name": "Hammond 1590B",
+  "pcb_width_mm": 99,
+  "pcb_height_mm": 53,
+  "standoffs": [
+    [-49.5, -26.5],
+    [ 49.5, -26.5],
+    [-49.5,  26.5],
+    [ 49.5,  26.5]
+  ],
+  "standoff_keepout_radius_mm": 3.5,
+  "notes": "Most common effects pedal enclosure. Landscape orientation. Typically 3 pots on top, jacks on sides, footswitch on front."
+}

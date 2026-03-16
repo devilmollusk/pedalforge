@@ -7,6 +7,70 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Set, Optional
 
 
+# ---------------------------------------------------------------------------
+# Panel anchor detection
+# ---------------------------------------------------------------------------
+# Maps reference prefix → anchor type. Matched against the start of the
+# uppercase reference designator (e.g. "POT1" → "pot", "J3" → "jack").
+_PANEL_ANCHOR_PREFIXES: Dict[str, str] = {
+    'POT': 'pot',
+    'RV':  'pot',
+    'VR':  'pot',
+    'J':   'jack',
+    'JACK': 'jack',
+    'SW':  'switch',
+    'FS':  'switch',
+    'LED': 'led',
+    'D_LED': 'led',
+}
+
+
+def _ref_anchor_type(ref: str) -> Optional[str]:
+    """Return panel anchor type for a reference designator, or None."""
+    r = ref.upper()
+    # Longest prefix match wins (so 'JACK' beats 'J')
+    best = None
+    best_len = 0
+    for prefix, atype in _PANEL_ANCHOR_PREFIXES.items():
+        if r.startswith(prefix) and len(prefix) > best_len:
+            best = atype
+            best_len = len(prefix)
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Signal flow stage parsing
+# ---------------------------------------------------------------------------
+# Net naming convention:
+#   IN or IN_*         → stage 0  (input)
+#   S1_* or ST1_*      → stage 1
+#   S2_* or ST2_*      → stage 2  ... etc.
+#   OUT or OUT_*       → output stage (mapped to max_stage after full scan)
+#
+# All matches are case-insensitive. A leading '/' (KiCad hierarchical
+# separator) is stripped before matching.
+
+_STAGE_INPUT_RE  = re.compile(r'^in(_|$)',       re.IGNORECASE)
+_STAGE_OUTPUT_RE = re.compile(r'^out(_|$)',      re.IGNORECASE)
+_STAGE_NUM_RE    = re.compile(r'^st?(\d+)_',     re.IGNORECASE)
+
+_STAGE_OUTPUT_SENTINEL = 9999  # replaced with max_stage + 1 after full scan
+
+
+def _parse_stage_net(net_name: str) -> Optional[int]:
+    """Return the stage index encoded in a net name, or None."""
+    n = net_name.lstrip('/')
+    if _STAGE_INPUT_RE.match(n):
+        return 0
+    m = _STAGE_NUM_RE.match(n)
+    if m:
+        return int(m.group(1))
+    if _STAGE_OUTPUT_RE.match(n):
+        return _STAGE_OUTPUT_SENTINEL
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Power net detection — net name patterns that are unambiguously power/ground.
 # Strips a leading '/' (KiCad hierarchical prefix) before matching.
 # Used to exclude power nets from HPWL: their contribution is a large constant
@@ -127,6 +191,36 @@ class ComponentGroup:
     member_indices: List[int]   # footprint indices in this group
     locked: bool = False
 
+
+@dataclass
+class PanelAnchor:
+    """A locked, panel-mounted component (pot, jack, switch, LED).
+
+    Its XY position is fixed by the enclosure drill pattern.  Unlocked
+    components that share a net with an anchor are pulled toward it by
+    the anchor-pull cost term.
+    """
+    ref: str
+    anchor_type: str          # 'pot', 'jack', 'switch', 'led'
+    fp_index: int             # index into BoardModel.footprints
+    x: int                    # board-space position (nm)
+    y: int
+    net_codes: Set[int] = field(default_factory=set)
+
+
+@dataclass
+class PedalConfig:
+    """Pedal-specific optimizer settings (weights + flow axis).
+
+    Kept separate from SAConfig so it can be added/removed without
+    touching the core annealing logic.
+    """
+    anchor_pull_weight: float = 10.0   # per nm of distance to nearest anchor
+    stage_pull_weight: float  = 5.0    # per nm deviation from target flow pos
+    flow_axis: str = 'y'               # 'y' (top→bottom) or 'x' (left→right)
+    flow_direction: int = 1            # +1 = increasing coord, -1 = decreasing
+
+
 @dataclass
 class BoardModel:
     """Complete board state for the optimizer — pure Python, no pcbnew."""
@@ -142,6 +236,10 @@ class BoardModel:
     component_groups: List[ComponentGroup] = field(default_factory=list)
     # Map from fp_index → group index (None if not grouped)
     fp_to_group: Dict[int, int] = field(default_factory=dict)
+    # Pedal-specific fields (empty/zero when not in pedal mode)
+    panel_anchors: List[PanelAnchor] = field(default_factory=list)
+    fp_stage: Dict[int, int] = field(default_factory=dict)  # fp_index → stage index
+    max_stage: int = 0  # highest stage index (output stage)
 
 
 def extract_board_model(board, selected_only: bool = False) -> BoardModel:
@@ -434,6 +532,54 @@ def extract_board_model(board, selected_only: bool = False) -> BoardModel:
         if not net.is_excluded and _is_power_net_name(net.net_name):
             net.is_excluded = True
 
+    # -----------------------------------------------------------------------
+    # Panel anchor detection
+    # Locked footprints whose reference matches a panel-component pattern
+    # become PanelAnchor objects.  Their fixed positions are used by the
+    # anchor-pull cost term to draw connected unlocked components toward them.
+    # -----------------------------------------------------------------------
+    panel_anchors: List[PanelAnchor] = []
+    for fp in footprints:
+        if not fp.locked:
+            continue
+        atype = _ref_anchor_type(fp.reference)
+        if atype is None:
+            continue
+        panel_anchors.append(PanelAnchor(
+            ref=fp.reference,
+            anchor_type=atype,
+            fp_index=fp.index,
+            x=fp.x,
+            y=fp.y,
+            net_codes=set(fp.net_codes),
+        ))
+
+    # -----------------------------------------------------------------------
+    # Signal flow stage assignment
+    # Parse net names for stage annotations and assign each footprint to the
+    # earliest stage it participates in.  Power nets are skipped.
+    # Output-stage nets (OUT / OUT_*) use sentinel 9999, normalised below.
+    # -----------------------------------------------------------------------
+    fp_stage: Dict[int, int] = {}
+    for fi, fp in enumerate(footprints):
+        min_stage: Optional[int] = None
+        for nc in fp.net_codes:
+            net = nets.get(nc)
+            if net is None or net.is_excluded:
+                continue
+            s = _parse_stage_net(net.net_name)
+            if s is not None:
+                if min_stage is None or s < min_stage:
+                    min_stage = s
+        if min_stage is not None:
+            fp_stage[fi] = min_stage
+
+    numbered = [s for s in fp_stage.values() if s != _STAGE_OUTPUT_SENTINEL]
+    max_stage = (max(numbered) + 1) if numbered else 0
+    for fi in list(fp_stage.keys()):
+        if fp_stage[fi] == _STAGE_OUTPUT_SENTINEL:
+            fp_stage[fi] = max_stage
+
     return BoardModel(
         footprints=footprints,
         nets=nets,
@@ -446,4 +592,7 @@ def extract_board_model(board, selected_only: bool = False) -> BoardModel:
         outline_polygon=outline_polygon,
         component_groups=component_groups,
         fp_to_group=fp_to_group,
+        panel_anchors=panel_anchors,
+        fp_stage=fp_stage,
+        max_stage=max_stage,
     )

@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import List, Callable, Optional, Tuple, Set
 
-from .board_model import BoardModel
+from .board_model import BoardModel, PedalConfig
 from .cost_function import CostState
 from .moves import (
     select_move_type, do_translate, do_median, do_swap, do_rotate,
@@ -511,6 +511,7 @@ def run_sa(
     model: BoardModel,
     config: Optional[SAConfig] = None,
     progress_callback: Optional[Callable[[int, int, float, float, float], bool]] = None,
+    pedal_config: Optional[PedalConfig] = None,
 ) -> SAResult:
     """
     Run simulated annealing on the board model with reheating and
@@ -552,7 +553,7 @@ def run_sa(
     initial_positions = _snapshot_positions(model)
 
     # Evaluate initial placement cost (start 0 uses this as starting point)
-    cost_state = CostState(model)
+    cost_state = CostState(model, pedal_config=pedal_config)
     initial_cost = cost_state.total_cost
 
     # Global best across all starts
@@ -582,7 +583,7 @@ def run_sa(
             _scatter_positions(model)
 
         # Fresh cost state for this start
-        cost_state = CostState(model)
+        cost_state = CostState(model, pedal_config=pedal_config)
 
         # Calibrate T0 for this starting placement
         t0 = auto_calibrate_t0(model, cost_state, config)

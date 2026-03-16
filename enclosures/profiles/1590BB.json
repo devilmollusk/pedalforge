@@ -1,0 +1,13 @@
+{
+  "name": "Hammond 1590BB",
+  "pcb_width_mm": 119,
+  "pcb_height_mm": 94,
+  "standoffs": [
+    [-59.5, -47],
+    [ 59.5, -47],
+    [-59.5,  47],
+    [ 59.5,  47]
+  ],
+  "standoff_keepout_radius_mm": 4.0,
+  "notes": "Larger enclosure for complex pedals. Landscape orientation. Room for 4+ pots."
+}

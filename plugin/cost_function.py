@@ -12,8 +12,8 @@ from __future__ import annotations
 import bisect
 import math
 import time
-from typing import Dict, List, Set, Tuple
-from .board_model import BoardModel, Net
+from typing import Dict, List, Optional, Set, Tuple
+from .board_model import BoardModel, Net, PanelAnchor, PedalConfig
 
 
 OVERLAP_WEIGHT = 50.0       # per-pair, multiplied by overlap distance (nm)
@@ -108,14 +108,31 @@ class CostState:
     are cached so incremental updates are O(n) instead of O(n²).
     """
 
-    def __init__(self, model: BoardModel, quiet: bool = False):
+    def __init__(self, model: BoardModel, quiet: bool = False,
+                 pedal_config: Optional[PedalConfig] = None):
         self.model = model
+        self._pedal_config: Optional[PedalConfig] = pedal_config
         self.net_hpwl: Dict[int, int] = {}
         self._total_hpwl: int = 0
         self._overlap_penalty: float = 0.0
         self._boundary_penalty: float = 0.0
         self._keepout_penalty: float = 0.0
         self.penalty_scale: float = 1.0  # scales boundary+keepout (not overlap)
+
+        # Pedal-specific cost caches
+        self._anchor_pull_penalty: float = 0.0
+        self._stage_pull_penalty: float = 0.0
+        self._fp_anchor_pull: Dict[int, float] = {}
+        self._fp_stage_pull: Dict[int, float] = {}
+
+        # Precompute: fp_index → list of anchors that share a net with it.
+        # Only populated when pedal_config is set and panel_anchors exist.
+        self._fp_to_anchors: Dict[int, List[PanelAnchor]] = {}
+        if pedal_config is not None:
+            for anchor in model.panel_anchors:
+                for fi, fp in enumerate(model.footprints):
+                    if not fp.locked and fp.net_codes & anchor.net_codes:
+                        self._fp_to_anchors.setdefault(fi, []).append(anchor)
 
         # Caches for incremental updates
         self._pair_overlaps: Dict[Tuple[int, int], float] = {}
@@ -339,12 +356,97 @@ class CostState:
                 total += v
         return total
 
+    # ------------------------------------------------------------------
+    # Pedal-specific cost terms
+    # ------------------------------------------------------------------
+
+    def _compute_fp_anchor_pull(self, fp_idx: int) -> float:
+        """Pull cost: sum of distances to all panel anchors sharing a net.
+
+        Encourages unlocked components to cluster near the panel-mounted
+        parts they connect to (pots, jacks, etc.), reducing off-board
+        wire lengths.
+        """
+        if self._pedal_config is None:
+            return 0.0
+        anchors = self._fp_to_anchors.get(fp_idx)
+        if not anchors:
+            return 0.0
+        fp = self.model.footprints[fp_idx]
+        weight = self._pedal_config.anchor_pull_weight
+        total = 0.0
+        for anchor in anchors:
+            dx = fp.x - anchor.x
+            dy = fp.y - anchor.y
+            total += math.sqrt(dx * dx + dy * dy) * weight
+        return total
+
+    def _compute_anchor_pull_penalty(self) -> float:
+        """Full recompute of anchor pull penalty. Populates per-fp cache."""
+        self._fp_anchor_pull.clear()
+        total = 0.0
+        for fi in range(len(self.model.footprints)):
+            v = self._compute_fp_anchor_pull(fi)
+            if v > 0.0:
+                self._fp_anchor_pull[fi] = v
+                total += v
+        return total
+
+    def _compute_fp_stage_pull(self, fp_idx: int) -> float:
+        """Stage ordering cost: penalise deviation from expected flow position.
+
+        Each stage-annotated footprint has a target position along the flow
+        axis computed by linear interpolation between board edges:
+            stage 0    → flow_start edge
+            max_stage  → flow_end edge
+
+        The penalty is weight * |actual - target| so the optimizer is gently
+        nudged into the correct row ordering without hard-constraining positions.
+        """
+        if self._pedal_config is None:
+            return 0.0
+        stage = self.model.fp_stage.get(fp_idx)
+        if stage is None:
+            return 0.0
+        max_stage = self.model.max_stage
+        if max_stage == 0:
+            return 0.0
+        cfg = self._pedal_config
+        t = stage / max_stage  # 0.0 = input, 1.0 = output
+        fp = self.model.footprints[fp_idx]
+        if cfg.flow_axis == 'y':
+            board_lo = self._oymin
+            board_hi = self._oymax
+            actual = fp.y
+        else:
+            board_lo = self._oxmin
+            board_hi = self._oxmax
+            actual = fp.x
+        if cfg.flow_direction > 0:
+            target = board_lo + t * (board_hi - board_lo)
+        else:
+            target = board_hi - t * (board_hi - board_lo)
+        return abs(actual - target) * cfg.stage_pull_weight
+
+    def _compute_stage_pull_penalty(self) -> float:
+        """Full recompute of stage pull penalty. Populates per-fp cache."""
+        self._fp_stage_pull.clear()
+        total = 0.0
+        for fi in range(len(self.model.footprints)):
+            v = self._compute_fp_stage_pull(fi)
+            if v > 0.0:
+                self._fp_stage_pull[fi] = v
+                total += v
+        return total
+
     def _compute_all(self):
         self._rebuild_bbox_arrays()
         self._compute_all_hpwl()
         self._overlap_penalty = self._compute_overlap_penalty()
         self._boundary_penalty = self._compute_boundary_penalty()
         self._keepout_penalty = self._compute_keepout_penalty()
+        self._anchor_pull_penalty = self._compute_anchor_pull_penalty()
+        self._stage_pull_penalty = self._compute_stage_pull_penalty()
 
     def update_penalty_scale(self, scale: float) -> None:
         """Set the penalty scale for boundary and keepout penalties.
@@ -355,10 +457,15 @@ class CostState:
 
     @property
     def total_cost(self) -> float:
-        """Cost with current penalty_scale applied to boundary+keepout."""
+        """Cost with current penalty_scale applied to boundary+keepout.
+
+        Pedal-specific terms (anchor pull, stage pull) are always at full
+        weight — they are optimization objectives, not hard constraints.
+        """
         return (float(self._total_hpwl) + self._overlap_penalty
                 + (self._boundary_penalty + self._keepout_penalty)
-                * self.penalty_scale)
+                * self.penalty_scale
+                + self._anchor_pull_penalty + self._stage_pull_penalty)
 
     @property
     def normalized_cost(self) -> float:
@@ -368,7 +475,8 @@ class CostState:
         regardless of when they were found during the anneal.
         """
         return (float(self._total_hpwl) + self._overlap_penalty
-                + self._boundary_penalty + self._keepout_penalty)
+                + self._boundary_penalty + self._keepout_penalty
+                + self._anchor_pull_penalty + self._stage_pull_penalty)
 
     @property
     def hpwl(self) -> int:
@@ -407,10 +515,14 @@ class CostState:
             'overlap': self._overlap_penalty,
             'boundary': self._boundary_penalty,
             'keepout': self._keepout_penalty,
+            'anchor_pull': self._anchor_pull_penalty,
+            'stage_pull': self._stage_pull_penalty,
             'net_hpwl': {nc: self.net_hpwl.get(nc, 0) for nc in affected_nets},
             'pair_overlaps': saved_pairs,
             'fp_boundary': {fi: self._fp_boundary.get(fi, 0.0) for fi in moved_fp_indices},
             'fp_keepout': {fi: self._fp_keepout.get(fi, 0.0) for fi in moved_fp_indices},
+            'fp_anchor_pull': {fi: self._fp_anchor_pull.get(fi, 0.0) for fi in moved_fp_indices},
+            'fp_stage_pull': {fi: self._fp_stage_pull.get(fi, 0.0) for fi in moved_fp_indices},
             'saved_bbox': saved_bbox,
             'moved_fp_indices': moved_fp_indices,
         }
@@ -425,6 +537,8 @@ class CostState:
         self._overlap_penalty = snap['overlap']
         self._boundary_penalty = snap['boundary']
         self._keepout_penalty = snap['keepout']
+        self._anchor_pull_penalty = snap.get('anchor_pull', 0.0)
+        self._stage_pull_penalty = snap.get('stage_pull', 0.0)
         for nc, h in snap['net_hpwl'].items():
             self.net_hpwl[nc] = h
 
@@ -448,6 +562,16 @@ class CostState:
                 self._fp_keepout[fi] = v
             else:
                 self._fp_keepout.pop(fi, None)
+        for fi, v in snap.get('fp_anchor_pull', {}).items():
+            if v > 0:
+                self._fp_anchor_pull[fi] = v
+            else:
+                self._fp_anchor_pull.pop(fi, None)
+        for fi, v in snap.get('fp_stage_pull', {}).items():
+            if v > 0:
+                self._fp_stage_pull[fi] = v
+            else:
+                self._fp_stage_pull.pop(fi, None)
 
         # Restore bbox arrays and sorted xmin list (footprint positions already reverted)
         for fi, bbox in snap.get('saved_bbox', {}).items():
@@ -556,5 +680,24 @@ class CostState:
                 self._fp_keepout[fi] = new_v
             self._keepout_penalty += new_v
         self.t_keepout += time.perf_counter() - _t3
+
+        # --- Anchor pull (incremental, moved fps only) ---
+        if self._pedal_config is not None:
+            for fi in moved_fp_indices:
+                old_v = self._fp_anchor_pull.pop(fi, 0.0)
+                self._anchor_pull_penalty -= old_v
+                new_v = self._compute_fp_anchor_pull(fi)
+                if new_v > 0.0:
+                    self._fp_anchor_pull[fi] = new_v
+                self._anchor_pull_penalty += new_v
+
+            # --- Stage pull (incremental, moved fps only) ---
+            for fi in moved_fp_indices:
+                old_v = self._fp_stage_pull.pop(fi, 0.0)
+                self._stage_pull_penalty -= old_v
+                new_v = self._compute_fp_stage_pull(fi)
+                if new_v > 0.0:
+                    self._fp_stage_pull[fi] = new_v
+                self._stage_pull_penalty += new_v
 
         return self.total_cost

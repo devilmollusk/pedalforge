@@ -1,0 +1,13 @@
+{
+  "name": "Hammond 125B",
+  "pcb_width_mm": 58,
+  "pcb_height_mm": 113,
+  "standoffs": [
+    [-29, -56.5],
+    [ 29, -56.5],
+    [-29,  56.5],
+    [ 29,  56.5]
+  ],
+  "standoff_keepout_radius_mm": 3.5,
+  "notes": "Tall narrow enclosure. Typical flow: top (input jack) to bottom (output jack). Pots on top face, footswitch on bottom face."
+}

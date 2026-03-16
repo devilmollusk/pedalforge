@@ -1,4 +1,4 @@
-"""Settings dialog with tiered complexity (Basic / Normal / Expert)."""
+"""Settings dialog for PedalPlacer — enclosure, flow axis, and SA parameters."""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,7 @@ from typing import Dict, Any, List, Optional, Tuple
 import wx
 
 from .annealer import SAConfig
+from .board_model import PedalConfig
 
 
 _SETTINGS_FILE = os.path.join(os.path.dirname(__file__), "settings.json")
@@ -31,9 +32,29 @@ PRESETS: Dict[str, Dict[str, Any]] = {
 _PRESET_NAMES = ["Fast", "Balanced", "Thorough"]
 _MODE_NAMES = ["Basic", "Normal", "Expert"]
 
+# Flow axis choices shown in the dialog
+_FLOW_CHOICES = [
+    "Y: Top → Bottom",
+    "Y: Bottom → Top",
+    "X: Left → Right",
+    "X: Right → Left",
+]
+
+# Anchor pull strength presets (weight values passed to PedalConfig)
+_ANCHOR_PULL_CHOICES = ["Low", "Medium", "High"]
+_ANCHOR_PULL_WEIGHTS = {"Low": 5.0, "Medium": 10.0, "High": 20.0}
+
+# Stage pull strength presets
+_STAGE_PULL_CHOICES = ["Low", "Medium", "High"]
+_STAGE_PULL_WEIGHTS = {"Low": 2.5, "Medium": 5.0, "High": 10.0}
+
 _DEFAULTS: Dict[str, Any] = {
     "mode": "Basic",
     "preset": "Balanced",
+    "enclosure": "125B",
+    "flow_choice": "Y: Top → Bottom",
+    "anchor_pull": "Medium",
+    "stage_pull": "Medium",
     "max_iterations": 200,
     "moves_per_temp": 0,
     "calibration_samples": 200,
@@ -70,17 +91,21 @@ def save_settings(data: Dict[str, Any]) -> None:
 
 
 class SettingsDialog(wx.Dialog):
-    """CadMust-Neo settings dialog with Basic / Normal / Expert tiers.
+    """PedalPlacer settings dialog.
 
-    board_info (optional) — dict produced by cadmust_neo_action._build_board_info():
-        moveable:    int   — number of moveable components
-        locked:      int   — number of locked components
-        signal_nets: int   — number of signal nets (non-power, >= 2 pads)
-        hpwl_mm:     float — current HPWL of signal nets (mm)
-        net_list:    List[Tuple[str, int, bool]]
-                           — (net_name, pad_count, is_auto_power)
-                             sorted by pad_count descending
-                             shown as a checklist; checked = excluded from HPWL
+    Adds pedal-specific controls (enclosure selector, flow axis, anchor pull
+    strength) above the standard SA parameter controls inherited from
+    CadMust-Neo.
+
+    board_info (optional) — dict produced by pedal_action._build_board_info():
+        moveable:      int   — number of moveable components
+        locked:        int   — number of locked components
+        anchors:       int   — number of detected panel anchors
+        staged:        int   — number of stage-annotated footprints
+        signal_nets:   int   — number of signal nets (non-power, >= 2 pads)
+        hpwl_mm:       float — current HPWL of signal nets (mm)
+        net_list:      List[Tuple[str, int, bool]]
+        enclosures:    List[str] — available enclosure profile names
     """
 
     # Minimum pad count for a signal net to appear in the exclusion list.
@@ -88,7 +113,7 @@ class SettingsDialog(wx.Dialog):
 
     def __init__(self, parent,
                  board_info: Optional[Dict[str, Any]] = None):
-        super().__init__(parent, title="CadMust-Neo Settings",
+        super().__init__(parent, title="PedalPlacer Settings",
                          style=wx.DEFAULT_DIALOG_STYLE)
 
         self._settings = load_settings()
@@ -136,6 +161,80 @@ class SettingsDialog(wx.Dialog):
             )
             info_sizer.Add(lbl_hpwl, 0, wx.LEFT | wx.BOTTOM | wx.RIGHT, 6)
             main_sizer.Add(info_sizer, 0, wx.ALL | wx.EXPAND, 8)
+
+        # --- Pedal settings (enclosure + flow axis + pull strengths) ---
+        pedal_box = wx.StaticBox(self, label="Pedal")
+        pedal_sizer = wx.StaticBoxSizer(pedal_box, wx.VERTICAL)
+        pedal_grid = wx.FlexGridSizer(cols=2, vgap=6, hgap=12)
+        pedal_grid.AddGrowableCol(1, 1)
+
+        # Enclosure selector
+        enc_label = wx.StaticText(self, label="Enclosure:")
+        enc_label.SetToolTip(
+            "Select the target enclosure.\n"
+            "Used for documentation and future auto-keepout generation.\n"
+            "The board outline in the PCB file is used for boundary enforcement."
+        )
+        enclosures = (self._board_info or {}).get('enclosures', ['125B'])
+        self._enc_choice = wx.Choice(self, choices=enclosures)
+        self._enc_choice.SetToolTip(enc_label.GetToolTipText())
+        pedal_grid.Add(enc_label, 0, wx.ALIGN_CENTER_VERTICAL)
+        pedal_grid.Add(self._enc_choice, 0, wx.EXPAND)
+
+        # Flow axis
+        flow_label = wx.StaticText(self, label="Signal flow:")
+        flow_label.SetToolTip(
+            "Direction of signal flow on the PCB.\n"
+            "Stage-annotated components (IN_*, S1_*, S2_*, OUT_*) will be\n"
+            "pulled toward their expected position along this axis.\n"
+            "Top→Bottom is typical for tall enclosures like the 125B."
+        )
+        self._flow_choice = wx.Choice(self, choices=_FLOW_CHOICES)
+        self._flow_choice.SetToolTip(flow_label.GetToolTipText())
+        pedal_grid.Add(flow_label, 0, wx.ALIGN_CENTER_VERTICAL)
+        pedal_grid.Add(self._flow_choice, 0, wx.EXPAND)
+
+        # Anchor pull strength
+        anch_label = wx.StaticText(self, label="Anchor pull:")
+        anch_label.SetToolTip(
+            "How strongly unlocked components are pulled toward the panel\n"
+            "anchors they connect to (pots, jacks, footswitch, LED).\n"
+            "Higher = tighter clustering near panel components.\n"
+            "Low is safer when anchors are spread across the whole board."
+        )
+        self._anchor_choice = wx.Choice(self, choices=_ANCHOR_PULL_CHOICES)
+        self._anchor_choice.SetToolTip(anch_label.GetToolTipText())
+        pedal_grid.Add(anch_label, 0, wx.ALIGN_CENTER_VERTICAL)
+        pedal_grid.Add(self._anchor_choice, 0, wx.EXPAND)
+
+        # Stage pull strength
+        stage_label = wx.StaticText(self, label="Stage ordering:")
+        stage_label.SetToolTip(
+            "How strongly stage-annotated components are nudged into their\n"
+            "expected position along the signal flow axis.\n"
+            "Has no effect if no nets use the IN_*, S1_*, S2_*, OUT_* convention."
+        )
+        self._stage_choice = wx.Choice(self, choices=_STAGE_PULL_CHOICES)
+        self._stage_choice.SetToolTip(stage_label.GetToolTipText())
+        pedal_grid.Add(stage_label, 0, wx.ALIGN_CENTER_VERTICAL)
+        pedal_grid.Add(self._stage_choice, 0, wx.EXPAND)
+
+        # Anchor/stage detection summary (shown when board_info is provided)
+        if self._board_info:
+            bi = self._board_info
+            n_anchors = bi.get('anchors', 0)
+            n_staged  = bi.get('staged', 0)
+            detect_str = (
+                f"{n_anchors} panel anchor{'s' if n_anchors != 1 else ''} detected"
+                f"  \u00b7  "
+                f"{n_staged} stage-annotated component{'s' if n_staged != 1 else ''}"
+            )
+            det_lbl = wx.StaticText(self, label=detect_str)
+            det_lbl.SetForegroundColour(wx.Colour(80, 80, 80))
+            pedal_sizer.Add(det_lbl, 0, wx.LEFT | wx.TOP | wx.RIGHT, 6)
+
+        pedal_sizer.Add(pedal_grid, 1, wx.ALL | wx.EXPAND, 6)
+        main_sizer.Add(pedal_sizer, 0, wx.ALL | wx.EXPAND, 8)
 
         # --- Mode selector ---
         self._mode_radio = wx.RadioBox(
@@ -396,6 +495,28 @@ class SettingsDialog(wx.Dialog):
     def _restore_values(self):
         s = self._settings
 
+        # Pedal controls
+        enc_names = [self._enc_choice.GetString(i)
+                     for i in range(self._enc_choice.GetCount())]
+        saved_enc = s.get("enclosure", "125B")
+        enc_idx = enc_names.index(saved_enc) if saved_enc in enc_names else 0
+        self._enc_choice.SetSelection(enc_idx)
+
+        saved_flow = s.get("flow_choice", "Y: Top → Bottom")
+        flow_idx = _FLOW_CHOICES.index(saved_flow) \
+            if saved_flow in _FLOW_CHOICES else 0
+        self._flow_choice.SetSelection(flow_idx)
+
+        saved_anchor = s.get("anchor_pull", "Medium")
+        anchor_idx = _ANCHOR_PULL_CHOICES.index(saved_anchor) \
+            if saved_anchor in _ANCHOR_PULL_CHOICES else 1
+        self._anchor_choice.SetSelection(anchor_idx)
+
+        saved_stage = s.get("stage_pull", "Medium")
+        stage_idx = _STAGE_PULL_CHOICES.index(saved_stage) \
+            if saved_stage in _STAGE_PULL_CHOICES else 1
+        self._stage_choice.SetSelection(stage_idx)
+
         mode_idx = _MODE_NAMES.index(s.get("mode", "Basic")) \
             if s.get("mode") in _MODE_NAMES else 0
         self._mode_radio.SetSelection(mode_idx)
@@ -485,6 +606,31 @@ class SettingsDialog(wx.Dialog):
             for i in range(self._net_checklist.GetCount()):
                 self._net_checklist.Check(i, check)
 
+    def build_pedal_config(self) -> PedalConfig:
+        """Build a PedalConfig from the pedal-specific dialog controls."""
+        flow_str = _FLOW_CHOICES[self._flow_choice.GetSelection()]
+        if flow_str.startswith('Y'):
+            axis = 'y'
+            direction = 1 if '→ Bottom' in flow_str else -1
+        else:
+            axis = 'x'
+            direction = 1 if '→ Right' in flow_str else -1
+
+        anchor_name = _ANCHOR_PULL_CHOICES[self._anchor_choice.GetSelection()]
+        stage_name  = _STAGE_PULL_CHOICES[self._stage_choice.GetSelection()]
+
+        return PedalConfig(
+            anchor_pull_weight=_ANCHOR_PULL_WEIGHTS[anchor_name],
+            stage_pull_weight=_STAGE_PULL_WEIGHTS[stage_name],
+            flow_axis=axis,
+            flow_direction=direction,
+        )
+
+    @property
+    def selected_enclosure(self) -> str:
+        """Return the selected enclosure profile name (e.g. '125B')."""
+        return self._enc_choice.GetString(self._enc_choice.GetSelection())
+
     def build_config(self) -> SAConfig:
         """Build an SAConfig from current dialog state."""
         mode = _MODE_NAMES[self._mode_radio.GetSelection()]
@@ -515,6 +661,10 @@ class SettingsDialog(wx.Dialog):
     def _on_ok(self, evt):
         # Save current values for next session
         data = {
+            "enclosure": self.selected_enclosure,
+            "flow_choice": _FLOW_CHOICES[self._flow_choice.GetSelection()],
+            "anchor_pull": _ANCHOR_PULL_CHOICES[self._anchor_choice.GetSelection()],
+            "stage_pull": _STAGE_PULL_CHOICES[self._stage_choice.GetSelection()],
             "mode": _MODE_NAMES[self._mode_radio.GetSelection()],
             "preset": _PRESET_NAMES[self._preset_radio.GetSelection()],
             "max_iterations": self._spin_max_iter.GetValue(),
