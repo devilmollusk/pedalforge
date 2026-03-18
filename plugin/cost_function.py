@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from .board_model import BoardModel, Net, PanelAnchor, PedalConfig
 
 
-OVERLAP_WEIGHT = 50.0       # per-pair, multiplied by overlap distance (nm)
+OVERLAP_WEIGHT = 300.0      # per-pair, multiplied by overlap distance (nm)
 BOUNDARY_WEIGHT = 50.0      # per-footprint, multiplied by distance outside rect bbox (nm)
 POLYGON_BOUNDARY_WEIGHT = 500.0  # polygon cutout violations (nm); 10× BOUNDARY_WEIGHT
                             # so that at high T (penalty_scale_min=0.1) the effective
@@ -139,6 +139,17 @@ class CostState:
         self._fp_boundary: Dict[int, float] = {}
         self._fp_keepout: Dict[int, float] = {}
 
+        # Group non-representatives: excluded from individual overlap detection.
+        # Their combined extent is covered by the representative's combined bbox.
+        self._group_non_reps: Set[int] = set()
+        self._group_rep_for: Dict[int, int] = {}  # non_rep_idx → rep_idx
+        for grp in model.component_groups:
+            if not grp.locked and len(grp.member_indices) >= 2:
+                rep = grp.member_indices[0]
+                for idx in grp.member_indices[1:]:
+                    self._group_non_reps.add(idx)
+                    self._group_rep_for[idx] = rep
+
         # Flat bbox arrays + sorted xmin list for O(log n + k) overlap neighbor scans
         n = len(model.footprints)
         self._bx1 = [0] * n
@@ -191,26 +202,57 @@ class CostState:
 
         self._compute_all()
 
+    def _effective_bbox(self, fi: int) -> Tuple[int, int, int, int]:
+        """Bbox for overlap detection.
+
+        Group representatives return the combined bbox of all their members,
+        so that no external footprint can be placed in the gap between members.
+        Non-grouped footprints return their own bbox.
+        """
+        gi = self.model.fp_to_group.get(fi)
+        if gi is None or fi in self._group_non_reps:
+            return self.model.footprints[fi].bbox
+        fps = self.model.footprints
+        members = self.model.component_groups[gi].member_indices
+        x1 = min(fps[m].bbox[0] for m in members)
+        y1 = min(fps[m].bbox[1] for m in members)
+        x2 = max(fps[m].bbox[2] for m in members)
+        y2 = max(fps[m].bbox[3] for m in members)
+        return (x1, y1, x2, y2)
+
     def _rebuild_bbox_arrays(self) -> None:
         """Populate flat bbox arrays and sorted xmin list from current footprint positions."""
-        for i, fp in enumerate(self.model.footprints):
-            x1, y1, x2, y2 = fp.bbox
-            self._bx1[i] = x1
-            self._by1[i] = y1
-            self._bx2[i] = x2
-            self._by2[i] = y2
-        self._xmin_items = sorted((self._bx1[i], i)
-                                  for i in range(len(self.model.footprints)))
+        for i in range(len(self.model.footprints)):
+            if i in self._group_non_reps:
+                self._bx1[i] = self._bx2[i] = self._by1[i] = self._by2[i] = 0
+            else:
+                x1, y1, x2, y2 = self._effective_bbox(i)
+                self._bx1[i] = x1
+                self._by1[i] = y1
+                self._bx2[i] = x2
+                self._by2[i] = y2
+        self._xmin_items = sorted(
+            (self._bx1[i], i)
+            for i in range(len(self.model.footprints))
+            if i not in self._group_non_reps
+        )
 
     def _update_bbox(self, fi: int) -> None:
-        """Update bbox arrays and sorted xmin list for a single footprint."""
+        """Update bbox arrays and sorted xmin list for a single footprint.
+
+        Non-representative group members redirect to their representative so
+        the representative's combined bbox stays current.
+        """
+        if fi in self._group_non_reps:
+            self._update_bbox(self._group_rep_for[fi])
+            return
         # Remove old xmin entry from sorted list
         old_x1 = self._bx1[fi]
         pos = bisect.bisect_left(self._xmin_items, (old_x1, fi))
         if pos < len(self._xmin_items) and self._xmin_items[pos] == (old_x1, fi):
             self._xmin_items.pop(pos)
-        # Update flat arrays
-        x1, y1, x2, y2 = self.model.footprints[fi].bbox
+        # Update flat arrays with effective bbox (combined for group reps)
+        x1, y1, x2, y2 = self._effective_bbox(fi)
         self._bx1[fi] = x1
         self._by1[fi] = y1
         self._bx2[fi] = x2
@@ -253,14 +295,17 @@ class CostState:
     def _compute_pair_overlap(self, i: int, j: int) -> float:
         """Compute overlap penalty for a single pair (i, j).
 
-        Skips pairs in the same component group — the designer placed
-        them intentionally and the group moves as a rigid body.
+        Skips intra-group pairs (designer placed intentionally, moves as rigid body).
+        Non-representative group members are also skipped — their extent is
+        already covered by the representative's combined bbox.
+        Uses cached bbox arrays which store combined bboxes for group reps.
         """
         if self._same_group(i, j):
             return 0.0
-        fps = self.model.footprints
-        x1min, y1min, x1max, y1max = fps[i].bbox
-        x2min, y2min, x2max, y2max = fps[j].bbox
+        if i in self._group_non_reps or j in self._group_non_reps:
+            return 0.0
+        x1min, y1min, x1max, y1max = self._bx1[i], self._by1[i], self._bx2[i], self._by2[i]
+        x2min, y2min, x2max, y2max = self._bx1[j], self._by1[j], self._bx2[j], self._by2[j]
         ox = max(0, min(x1max, x2max) - max(x1min, x2min))
         oy = max(0, min(y1max, y2max) - max(y1min, y2min))
         if ox > 0 and oy > 0:
@@ -575,6 +620,8 @@ class CostState:
 
         # Restore bbox arrays and sorted xmin list (footprint positions already reverted)
         for fi, bbox in snap.get('saved_bbox', {}).items():
+            if fi in self._group_non_reps:
+                continue  # non-reps have no xmin_items entry; rep is restored separately
             # Remove current (post-move) xmin from sorted list
             cur_x1 = self._bx1[fi]
             pos = bisect.bisect_left(self._xmin_items, (cur_x1, fi))
@@ -660,8 +707,10 @@ class CostState:
         _t2 = time.perf_counter()
         self.t_overlap += _t2 - _t1
 
-        # --- Boundary (incremental, moved fps only) ---
+        # --- Boundary (incremental, moved fps only; skip non-rep group members) ---
         for fi in moved_fp_indices:
+            if fi in self._group_non_reps:
+                continue
             old_v = self._fp_boundary.pop(fi, 0.0)
             self._boundary_penalty -= old_v
             new_v = self._compute_fp_boundary(fi)
@@ -671,8 +720,10 @@ class CostState:
         _t3 = time.perf_counter()
         self.t_boundary += _t3 - _t2
 
-        # --- Keepout (incremental, moved fps only) ---
+        # --- Keepout (incremental, moved fps only; skip non-rep group members) ---
         for fi in moved_fp_indices:
+            if fi in self._group_non_reps:
+                continue
             old_v = self._fp_keepout.pop(fi, 0.0)
             self._keepout_penalty -= old_v
             new_v = self._compute_fp_keepout(fi)

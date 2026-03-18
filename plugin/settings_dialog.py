@@ -262,6 +262,17 @@ class SettingsDialog(wx.Dialog):
         self._preset_radio.Bind(wx.EVT_RADIOBOX, self._on_preset_change)
         main_sizer.Add(self._preset_radio, 0, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
 
+        # --- Reposition silkscreen labels ---
+        self._chk_reposition_silk = wx.CheckBox(
+            self, label="Reposition reference labels after placement")
+        self._chk_reposition_silk.SetToolTip(
+            "When checked, reference designators are moved to avoid overlapping\n"
+            "footprints after placement. Uncheck to keep labels at their original\n"
+            "position relative to each footprint."
+        )
+        main_sizer.Add(self._chk_reposition_silk, 0,
+                       wx.LEFT | wx.RIGHT | wx.TOP, 10)
+
         # --- Move selected only ---
         self._chk_selected_only = wx.CheckBox(
             self, label="Move selected components only")
@@ -535,6 +546,7 @@ class SettingsDialog(wx.Dialog):
         self._spin_penalty_scale.SetValue(float(s.get("penalty_scale_min", 0.10)))
         self._spin_num_starts.SetValue(int(s.get("num_starts", 1)))
         self._chk_selected_only.SetValue(bool(s.get("move_selected_only", False)))
+        self._chk_reposition_silk.SetValue(bool(s.get("reposition_silk", False)))
 
     def _on_preset_change(self, evt):
         """When preset changes in Expert mode, update the parameter controls."""
@@ -587,6 +599,11 @@ class SettingsDialog(wx.Dialog):
     def move_selected_only(self) -> bool:
         """True if only selected components should be moved."""
         return self._chk_selected_only.GetValue()
+
+    @property
+    def reposition_silk(self) -> bool:
+        """True if reference labels should be repositioned after placement."""
+        return self._chk_reposition_silk.GetValue()
 
     @property
     def excluded_net_names(self):
@@ -677,6 +694,7 @@ class SettingsDialog(wx.Dialog):
             "penalty_scale_min": self._spin_penalty_scale.GetValue(),
             "num_starts": self._spin_num_starts.GetValue(),
             "move_selected_only": self._chk_selected_only.GetValue(),
+            "reposition_silk": self._chk_reposition_silk.GetValue(),
         }
         save_settings(data)
         self.EndModal(wx.ID_OK)

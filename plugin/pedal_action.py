@@ -646,6 +646,7 @@ class PedalPlacerAction(pcbnew.ActionPlugin):
         pedal_config = dlg.build_pedal_config()
         selected_only = dlg.move_selected_only
         excluded_net_names = dlg.excluded_net_names
+        reposition_silk = dlg.reposition_silk
         dlg.Destroy()
 
         # If "move selected only" is on, verify something is selected
@@ -752,11 +753,13 @@ class PedalPlacerAction(pcbnew.ActionPlugin):
         verify_model = extract_board_model(board, selected_only=selected_only)
         verify_cs = CostState(verify_model)
 
-        # Auto-place silkscreen reference designators
-        from .silkscreen import extract_silkscreen_model, place_silkscreen, apply_silkscreen
-        silk_model = extract_silkscreen_model(board, verify_model)
-        silk_positions = place_silkscreen(silk_model)
-        n_silk_moved = apply_silkscreen(board, silk_model, silk_positions, board_model=verify_model)
+        # Auto-place silkscreen reference designators (opt-in)
+        n_silk_moved = 0
+        if reposition_silk:
+            from .silkscreen import extract_silkscreen_model, place_silkscreen, apply_silkscreen
+            silk_model = extract_silkscreen_model(board, verify_model)
+            silk_positions = place_silkscreen(silk_model)
+            n_silk_moved = apply_silkscreen(board, silk_model, silk_positions, board_model=verify_model)
 
         # Use verified HPWL (matches what next run will see)
         hpwl_before_mm = initial_hpwl / 1e6
