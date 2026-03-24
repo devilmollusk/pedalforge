@@ -1,4 +1,4 @@
-"""Settings dialog for PedalPlacer — enclosure, flow axis, and SA parameters."""
+"""Settings dialog for PedalForge — enclosure, flow axis, and SA parameters."""
 from __future__ import annotations
 
 import json
@@ -91,7 +91,7 @@ def save_settings(data: Dict[str, Any]) -> None:
 
 
 class SettingsDialog(wx.Dialog):
-    """PedalPlacer settings dialog.
+    """PedalForge settings dialog.
 
     Adds pedal-specific controls (enclosure selector, flow axis, anchor pull
     strength) above the standard SA parameter controls inherited from
@@ -113,7 +113,7 @@ class SettingsDialog(wx.Dialog):
 
     def __init__(self, parent,
                  board_info: Optional[Dict[str, Any]] = None):
-        super().__init__(parent, title="PedalPlacer Settings",
+        super().__init__(parent, title="PedalForge Settings",
                          style=wx.DEFAULT_DIALOG_STYLE)
 
         self._settings = load_settings()

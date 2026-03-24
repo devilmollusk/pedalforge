@@ -1,4 +1,4 @@
-"""PedalPlacer KiCad Action Plugin — entry point."""
+"""PedalForge KiCad Action Plugin — entry point."""
 import os
 import sys
 import pcbnew
@@ -333,7 +333,7 @@ class _ResultsDialog(wx.Dialog):
     def __init__(self, parent, *, hpwl_before_mm, hpwl_after_mm, hpwl_change_pct,
                  n_overlaps, n_keepout, n_silk_moved, elapsed, total_moves,
                  accepted_moves):
-        super().__init__(parent, title="PedalPlacer \u2014 Results",
+        super().__init__(parent, title="PedalForge \u2014 Results",
                          style=wx.DEFAULT_DIALOG_STYLE)
 
         sizer = wx.BoxSizer(wx.VERTICAL)
@@ -449,7 +449,7 @@ class _ProgressDialog(wx.Dialog):
     """Custom progress dialog with temperature gradient bar and wirelength bar."""
 
     def __init__(self, parent, initial_hpwl):
-        super().__init__(parent, title="PedalPlacer Optimizer",
+        super().__init__(parent, title="PedalForge Optimizer",
                          style=wx.DEFAULT_DIALOG_STYLE)
         self.cancelled = False
         self._initial_hpwl = initial_hpwl
@@ -611,11 +611,11 @@ def _build_board_info(model, cs):
     }
 
 
-class PedalPlacerAction(pcbnew.ActionPlugin):
+class PedalForgeAction(pcbnew.ActionPlugin):
     def defaults(self):
-        self.name = "PedalPlacer"
+        self.name = "PedalForge"
         self.category = "Layout"
-        self.description = "Optimize effects pedal PCB placement using simulated annealing"
+        self.description = "PedalForge — PCB placement optimizer and routing prioritizer for effects pedals"
         self.show_toolbar_button = True
         self.icon_file_name = os.path.join(os.path.dirname(__file__), 'icon.png')
         self.dark_icon_file_name = os.path.join(os.path.dirname(__file__), 'icon_dark.png')
@@ -627,7 +627,7 @@ class PedalPlacerAction(pcbnew.ActionPlugin):
         if moveable_count < 2:
             wx.MessageBox(
                 "Need at least 2 unlocked footprints to optimize.",
-                "PedalPlacer", wx.OK | wx.ICON_WARNING,
+                "PedalForge", wx.OK | wx.ICON_WARNING,
             )
             return
 
@@ -660,7 +660,7 @@ class PedalPlacerAction(pcbnew.ActionPlugin):
                     "No unlocked components are selected.\n\n"
                     "Select the components you want to optimize in the PCB editor first,\n"
                     "or uncheck 'Move selected components only'.",
-                    "PedalPlacer", wx.OK | wx.ICON_WARNING,
+                    "PedalForge", wx.OK | wx.ICON_WARNING,
                 )
                 return
 
@@ -738,7 +738,7 @@ class PedalPlacerAction(pcbnew.ActionPlugin):
                 f"Optimization cancelled.\n\n"
                 f"Best HPWL improvement so far: {cancel_hpwl_pct:.1f}%\n"
                 f"Apply partial result?",
-                "PedalPlacer",
+                "PedalForge",
                 wx.YES_NO | wx.ICON_QUESTION,
             )
             if answer != wx.YES:
@@ -821,3 +821,108 @@ class PedalPlacerAction(pcbnew.ActionPlugin):
 
         if not accepted:
             restore_original_positions(board, original_positions)
+
+
+class PedalForgeRouteAction(pcbnew.ActionPlugin):
+    """Second toolbar button — opens the routing priority / DSN export dialog."""
+
+    def defaults(self):
+        self.name = "PedalForge: Route Priority"
+        self.category = "Layout"
+        self.description = "Classify nets by pedal circuit role and export a prioritised DSN for freerouting"
+        self.show_toolbar_button = True
+        self.icon_file_name = os.path.join(os.path.dirname(__file__), 'icon.png')
+        self.dark_icon_file_name = os.path.join(os.path.dirname(__file__), 'icon_dark.png')
+
+    @staticmethod
+    def _log(msg: str) -> None:
+        try:
+            import datetime
+            log_path = os.path.join(os.path.dirname(__file__), "route_debug.log")
+            with open(log_path, "a") as f:
+                f.write(f"[{datetime.datetime.now():%H:%M:%S}] {msg}\n")
+        except Exception:
+            pass
+
+    def Run(self):
+        import tempfile
+        from .route_dialog import NetPriorityDialog
+        from .dsn_reorder import reorder_dsn
+
+        self._log("Run() started")
+
+        board = pcbnew.GetBoard()
+        if board is None:
+            wx.MessageBox("No board loaded.", "PedalForge", wx.OK | wx.ICON_WARNING)
+            return
+        self._log(f"board={board.GetFileName()!r}")
+
+        # Suggest DSN path alongside the board file
+        board_path = board.GetFileName()
+        if board_path:
+            base = os.path.splitext(board_path)[0]
+            dsn_path = base + "_priority.dsn"
+        else:
+            dsn_path = ""
+
+        self._log("opening NetPriorityDialog")
+        dlg = NetPriorityDialog(None, board, dsn_path=dsn_path)
+        self._log("calling ShowModal")
+        result = dlg.ShowModal()
+        export_params = dlg._export_params   # (out_path, overrides, included_net_names) or None
+        is_route_now  = dlg._is_route_now
+        self._log(f"ShowModal returned result={result} is_route_now={is_route_now} params={export_params is not None}")
+        dlg.Destroy()   # fully unwind modal loop before any pcbnew calls
+        self._log("dlg.Destroy() done")
+
+        if result != wx.ID_OK or export_params is None:
+            self._log("cancelled or no params — returning")
+            return
+
+        out_path, overrides, included_net_names = export_params
+        self._log(f"out_path={out_path!r} overrides={len(overrides)} included={included_net_names is not None}")
+
+        # Export DSN from the live board — must happen outside the modal loop
+        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".dsn")
+        os.close(tmp_fd)
+        self._log(f"tmp DSN={tmp_path!r}")
+        try:
+            self._log("calling ExportSpecctraDSN")
+            ok = pcbnew.ExportSpecctraDSN(tmp_path)
+            self._log(f"ExportSpecctraDSN returned {ok}")
+            if not ok:
+                wx.MessageBox(
+                    "KiCad failed to export the DSN.\n"
+                    "Make sure the board has a valid outline and nets.",
+                    "PedalForge", wx.OK | wx.ICON_ERROR,
+                )
+                return
+
+            self._log("calling reorder_dsn")
+            reorder_dsn(tmp_path, out_path, overrides=overrides,
+                        included_net_names=included_net_names)
+            self._log("reorder_dsn done")
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+        if is_route_now:
+            self._log("launching freerouting")
+            from .freerouter import launch_freerouting
+            launch_freerouting(None, pcbnew.GetBoard(), out_path)
+            self._log("launch_freerouting returned")
+        else:
+            if included_net_names is not None:
+                desc = f"Filtered pass: {len(included_net_names)} nets"
+            else:
+                desc = "All nets included"
+            wx.MessageBox(
+                f"Prioritised DSN written to:\n{out_path}\n\n"
+                f"{desc}\n\n"
+                "Open this file in freerouting to begin the route.",
+                "PedalForge — Export Complete",
+                wx.OK | wx.ICON_INFORMATION,
+            )
+        self._log("Run() complete")
